@@ -4,6 +4,9 @@ on: [push]
 
 jobs:
   mnt-test-using-qkcli:
+    # Checks out QuarkChain/qkcli with the GH_TOKEN secret, which forks and
+    # mirrors do not have.
+    if: ${{ github.repository == 'QuarkChain/goquarkchain' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
