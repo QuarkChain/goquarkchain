@@ -4,6 +4,9 @@ on:
     - cron: '0 13 * * *'
 jobs:
   download-snapshot-and-checkdb:
+    # Needs the SBOX_SA_PASSWORD secret and QuarkChain's self-hosted runner,
+    # so skip it on forks and mirrors instead of failing there every day.
+    if: ${{ github.repository == 'QuarkChain/goquarkchain' }}
     runs-on: self-hosted
     container: quarkchaindocker/goquarkchain:test1.6.1
     timeout-minutes: 2880

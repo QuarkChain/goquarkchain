@@ -3,7 +3,9 @@ on:
   push:
     tags:
       - mainnet*
-
+  # Builds all three binaries without publishing them, to check the release
+  # builds without pushing a tag.
+  workflow_dispatch:
 
 jobs:
   build_centos:
@@ -11,14 +13,14 @@ jobs:
     container: sunchunfeng/goqkc_centos8
 
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
       - name: centos8_build
         run: |
           cd consensus/qkchash/native && make && cd -
           cd cmd/cluster && go build -o ./centos8/cluster
 
       - name: upload cluster_centos
-        uses: actions/upload-artifact@v1
+        uses: actions/upload-artifact@v7
         with:
           name: cluster_centos
           path: ./cmd/cluster/centos8/cluster
@@ -26,17 +28,23 @@ jobs:
 
   build_ubuntu:
     runs-on: ubuntu-latest
-    container: quarkchaindocker/goquarkchain
 
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
+      # quarkchaindocker/goquarkchain is Ubuntu 18.04 (glibc 2.27). The Node.js
+      # runtime that runs JavaScript actions needs glibc 2.28 or newer, so
+      # actions/checkout and actions/upload-artifact cannot run inside it as a
+      # job container. Run only the build in it, so the binary still links
+      # against glibc 2.27 as before.
       - name: ubuntu18-build
         run: |
-          cd consensus/qkchash/native && make && cd -
-          cd cmd/cluster && go build -o ./ubuntu18/cluster
+          docker run --rm -v "$PWD:/src" -w /src quarkchaindocker/goquarkchain bash -ec '
+            cd consensus/qkchash/native && make && cd /src
+            cd cmd/cluster && go build -o ./ubuntu18/cluster
+          '
 
       - name: upload cluster ubuntu
-        uses: actions/upload-artifact@v1
+        uses: actions/upload-artifact@v7
         with:
           name: cluster_ubuntu
           path: ./cmd/cluster/ubuntu18/cluster
@@ -48,50 +56,63 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
+      # Pin Go instead of installing MSYS2's latest mingw-w64-x86_64-go.
+      # github.com/fjl/memsize uses go:linkname to runtime.stopTheWorld; its
+      # signature changed in Go 1.21 and from Go 1.23 the linker rejects the
+      # reference ("invalid reference to runtime.stopTheWorld"). Go 1.20 is
+      # the newest release that builds cmd/cluster as is.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.20.14"
+          cache: false
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
           update: true
+          # Keep the Windows PATH so the MSYS2 shell uses the Go set up above.
+          path-type: inherit
           install: mingw-w64-x86_64-toolchain swig gcc make
       - name: windows-build
         run: |
-          pacman -S --noconfirm mingw-w64-x86_64-go
-          export GOROOT=/mingw64/lib/go
-          export GOPATH=/mingw64
           cd consensus/qkchash/native && make && cd -
           go version
           cd cmd/cluster && pwd && go build -o ./windows/cluster.exe
 
 
       - name: upload cluster windows
-        uses: actions/upload-artifact@v1
+        uses: actions/upload-artifact@v7
         with:
           name: cluster_windows
           path: ./cmd/cluster/windows/cluster.exe
 
   build:
     name: Upload Release Asset
+    # Publishing needs this repository's release rights; skip it on forks and
+    # mirrors that copy the mainnet* tags, and on manual runs.
+    if: ${{ github.repository == 'QuarkChain/goquarkchain' && startsWith(github.ref, 'refs/tags/') }}
     needs: [build_centos, build_ubuntu,build_windows]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout code
-        uses: actions/checkout@v1
+        uses: actions/checkout@v4
       - name: Download cluster_centos artifact
-        uses: actions/download-artifact@master
+        uses: actions/download-artifact@v8
         with:
           name: cluster_centos
           path: ./cmd/cluster/centos8
 
 
       - name: Download cluster_ubuntu artifact
-        uses: actions/download-artifact@master
+        uses: actions/download-artifact@v8
         with:
           name: cluster_ubuntu
           path: ./cmd/cluster/ubuntu18
 
       - name: Download cluster_windows artifact
-        uses: actions/download-artifact@master
+        uses: actions/download-artifact@v8
         with:
           name: cluster_windows
           path: ./cmd/cluster/windows
@@ -106,49 +127,40 @@ jobs:
           cp -rf  ./cmd/cluster/run_cluster.sh release/
           zip -r release.zip release
 
-      - name: Create Release
-        id: create_release
-        uses: actions/create-release@v1
+      # actions/create-release and actions/upload-release-asset are archived
+      # and run on Node.js 12; the GitHub CLI on the runner does the same.
+      - name: Create Release and upload asset
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: ${{ github.ref }}
-          release_name: Release ${{ github.ref }}
-          draft: false
-          prerelease: false
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" ./release.zip --verify-tag \
+            --title "Release $TAG" --notes ""
 
-      - name: Upload Release Asset
-        id: upload-release-asset
-        uses: actions/upload-release-asset@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ steps.create_release.outputs.upload_url }} # This pulls from the CREATE RELEASE step above, referencing it's ID to get its outputs object, which include a `upload_url`. See this blog post for more info: https://jasonet.co/posts/new-features-of-github-actions/#passing-data-to-future-steps
-          asset_path: ./release.zip
-          asset_name: release.zip
-          asset_content_type: application/zip
   s3:
     name: Upload S3
+    # Needs the AWS secrets; skip it on forks and mirrors, and on manual runs.
+    if: ${{ github.repository == 'QuarkChain/goquarkchain' && startsWith(github.ref, 'refs/tags/') }}
     needs: [build_centos, build_ubuntu,build_windows]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v1
+        uses: actions/checkout@v4
       - name: Download cluster_centos artifact
-        uses: actions/download-artifact@master
+        uses: actions/download-artifact@v8
         with:
           name: cluster_centos
           path: ./cmd/cluster/centos8
 
 
       - name: Download cluster_ubuntu artifact
-        uses: actions/download-artifact@master
+        uses: actions/download-artifact@v8
         with:
           name: cluster_ubuntu
           path: ./cmd/cluster/ubuntu18
 
       - name: Download cluster_windows artifact
-        uses: actions/download-artifact@master
+        uses: actions/download-artifact@v8
         with:
           name: cluster_windows
           path: ./cmd/cluster/windows
@@ -175,12 +187,13 @@ jobs:
           cp ./cmd/cluster/${ref:10}.zip  release/$rep/
           echo ${ref:10} > release/$rep/LATEST
       - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v1
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: us-east-1
+      # AWS CLI v2 is preinstalled on GitHub's Ubuntu runners; Ubuntu 24.04
+      # has no awscli apt package.
       - name: Deploy static site to S3 bucket
         run: |
-          sudo apt-get update && sudo apt-get install awscli -y
           aws s3 sync release/ s3://goqkcmainnet/data/release
